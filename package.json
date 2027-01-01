@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "dev": "node --watch server.mjs",
+    "desktop": "node desktop.mjs",
+    "install-desktop": "powershell -ExecutionPolicy Bypass -File scripts/install-desktop.ps1"
   },
   "engines": {
     "node": ">=20"

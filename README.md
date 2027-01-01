@@ -33,6 +33,16 @@ Ouvre ensuite <http://127.0.0.1:3456>, autorise le micro et clique sur **Démarr
 
 Aucun `npm install` n'est nécessaire.
 
+### 🖥️ Application de bureau (Windows)
+
+```bash
+npm run install-desktop
+```
+
+Une icône **OpenCode Voice** apparaît sur le Bureau et dans le menu Démarrer. Elle ouvre l'application dans sa propre fenêtre, sans terminal ; fermer la fenêtre arrête le serveur. Elle utilise Microsoft Edge et ne nécessite aucun téléchargement.
+
+Si tu déplaces le dossier, relance la commande.
+
 ### Travailler sur un autre projet
 
 L'agent travaille dans le dossier courant. Pour viser un autre dossier :
