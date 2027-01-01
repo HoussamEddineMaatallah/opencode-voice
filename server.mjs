@@ -29,6 +29,10 @@ const HOST = '127.0.0.1';
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 const PROJECT_DIR = path.resolve(process.env.OPENCODE_VOICE_DIR || process.cwd());
 const DEFAULT_TITLE = 'Appel vocal';
+const VOICE_STYLE =
+  'Consigne : tu es en conversation vocale. Réponds dans la langue de l’utilisateur, en une à trois phrases courtes et naturelles, ' +
+  'sans liste, tableau, titre ni bloc de code, sauf si on te demande plus de détails. Les tâches demandées restent à faire entièrement.';
+const styledSessions = new Set();
 
 // ---------------------------------------------------------------------------
 // Connexion au serveur OpenCode
@@ -407,6 +411,13 @@ const routes = [
       const body = await readJsonBody(req);
       const text = typeof body.text === 'string' ? body.text.trim() : '';
       if (!text) throw Object.assign(new Error('Texte vide'), { status: 400 });
+      if (!styledSessions.has(id)) {
+        await oc(sessionPath(id, '/synthetic'), {
+          method: 'POST',
+          body: { text: VOICE_STYLE, description: 'Mode vocal : réponses courtes', resume: false },
+        });
+        styledSessions.add(id);
+      }
       await oc(sessionPath(id, '/prompt'), {
         method: 'POST',
         body: { text, ...(body.metadata ? { metadata: body.metadata } : {}) },

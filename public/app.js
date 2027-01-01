@@ -162,10 +162,15 @@
     rate: LS.get('rate', 1.05),
     autoSpeak: LS.get('autoSpeak', true),
     announce: LS.get('announce', true),
+    bargeIn: LS.get('bargeIn', true),
     muted: false, // voix coupée pour le tour en cours
   };
 
   let recognition = null;
+  let heard = '';
+  let silenceTimer = null;
+  let recentSpeech = []; // dernières phrases lues, pour reconnaître l'écho
+  let lastSpeechEnd = 0;
   let pollTimer = null;
   let speakRun = 0;
   let currentUtterance = null;
@@ -191,7 +196,7 @@
     const ids = [
       'connCard', 'connDot', 'connTitle', 'connUrl', 'connDir',
       'sessionSelect', 'newSessionBtn', 'modelSelect', 'variantField', 'variantSelect',
-      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle', 'announceToggle',
+      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle', 'announceToggle', 'bargeToggle',
       'sessionTitle', 'statusPill', 'statusText', 'callBtn', 'callBtnText',
       'banner', 'bannerText', 'bannerClose', 'transcript', 'emptyState', 'messages',
       'pendingZone', 'interim', 'interimText', 'textForm', 'textInput',
@@ -901,7 +906,6 @@
       onReplySpoken();
       return;
     }
-    if (state.voiceState === 'listening') releaseRecognition();
     speakProgress(true);
     if (reply?.error) enqueueSpeech(`L'agent a rencontré une erreur : ${reply.error}`);
     else if (!reply) enqueueSpeech("Je n'ai pas reçu de réponse.");
@@ -927,22 +931,18 @@
       toast("Aucune session active.", 'error');
       return;
     }
-    if (state.busy || state.awaiting) {
-      toast("L'agent est déjà en train de répondre…");
-      return;
-    }
-
-    // Coupe le micro et la voix en cours (barge-in)
-    releaseRecognition();
-    if (state.voiceState === 'speaking') stopSpeaking();
+    stopSpeaking();
 
     state.muted = false;
     spokenChars.clear();
+    // Ne pas relire la réponse précédente, même si elle arrive encore.
+    for (const m of state.messages) if (m.role === 'assistant') spokenChars.set(m.id, Infinity);
     announcedTools.clear();
     state.awaiting = true;
     state.awaitingSince = Date.now();
     state.tempUser = text;
     setVoiceState('thinking');
+    keepMic();
     lastTranscriptSig = '';
     renderMessages();
     scrollToBottom(true);
@@ -1070,6 +1070,7 @@
     }
     const run = speakRun;
     speechActive = true;
+    recentSpeech = [...recentSpeech.slice(-11), normalize(chunk)];
     setVoiceState('speaking');
     const u = new SpeechSynthesisUtterance(chunk);
     u.lang = state.lang;
@@ -1079,6 +1080,7 @@
     const next = () => {
       if (run !== speakRun) return;
       speechActive = false;
+      lastSpeechEnd = Date.now();
       pumpSpeech();
     };
     u.onend = next;
@@ -1093,10 +1095,11 @@
   function enqueueSpeech(text) {
     if (!HAS_TTS) return;
     const clean = speechify(text);
-    if (!clean) return;
-    if (state.voiceState === 'listening') releaseRecognition();
+    if (!clean || heard) return; // on ne parle pas par-dessus l'utilisateur
+    if (!bargeAllowed()) releaseRecognition();
     speechQueue.push(...splitForSpeech(clean));
     pumpSpeech();
+    keepMic();
   }
 
   function whenSpeechDone(callback) {
@@ -1114,6 +1117,7 @@
     speakRun++;
     currentUtterance = null;
     speechQueue = [];
+    if (speechActive) lastSpeechEnd = Date.now();
     speechActive = false;
     speechDone = null;
     if (HAS_TTS) window.speechSynthesis.cancel();
@@ -1354,20 +1358,42 @@
     el.interimText.textContent = '';
   }
 
+  // Le micro reste ouvert pendant l'appel, y compris quand l'agent parle (coupure de parole).
+  const SILENCE_MS = 1100; // silence qui marque la fin d'une phrase
+  const ECHO_MS = 1500; // la reconnaissance peut restituer la voix de synthèse avec retard
+  const INTERRUPT_WORDS = ['stop', 'arrete', 'attends', 'attend', 'wait'];
+
+  /** Mots entendus qui ne viennent pas de ce que l'agent vient de dire. */
+  function novelWords(text) {
+    const said = new Set(recentSpeech.join(' ').split(' '));
+    return normalize(text)
+      .split(' ')
+      .filter((w) => w.length > 1 && !said.has(w));
+  }
+
+  const isUserVoice = (text) => {
+    const words = novelWords(text);
+    return words.length >= 2 || words.some((w) => INTERRUPT_WORDS.includes(w));
+  };
+
+  const echoPossible = () => speechActive || Date.now() - lastSpeechEnd < ECHO_MS;
+
+  // Pendant une demande d'autorisation ou une question, on n'écoute qu'après : sa propre voix ne doit pas répondre.
+  const bargeAllowed = () => state.callMode && state.bargeIn && !state.permissions.length && !state.forms.length;
+
   function releaseRecognition() {
+    clearTimeout(silenceTimer);
+    heard = '';
+    hideInterim();
     if (!recognition) return;
     const rec = recognition;
     recognition = null;
+    rec.onstart = rec.onresult = rec.onerror = rec.onend = null;
     try {
-      rec.onstart = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
       rec.abort();
     } catch {
       /* ignore */
     }
-    hideInterim();
   }
 
   function startListening() {
@@ -1376,35 +1402,54 @@
       return;
     }
     if (!state.sessionID) return;
-
     if (state.voiceState === 'speaking') stopSpeaking();
-    releaseRecognition();
+    setVoiceState('listening');
+    openMic();
+  }
 
+  /** Rouvre le micro pendant un appel sans changer l'état affiché. */
+  function keepMic() {
+    if (!state.callMode) return;
+    if (state.voiceState === 'speaking' && !bargeAllowed()) return;
+    openMic();
+  }
+
+  function openMic() {
+    if (recognition || !SR) return;
     const rec = new SR();
     recognition = rec;
     rec.lang = state.lang;
     rec.interimResults = true;
-    rec.continuous = false;
+    rec.continuous = true;
     rec.maxAlternatives = 1;
 
-    let finalText = '';
+    const echoes = new Set();
     let gotError = null;
-
-    rec.onstart = () => {
-      if (recognition !== rec) return;
-      setVoiceState('listening');
-    };
 
     rec.onresult = (event) => {
       if (recognition !== rec) return;
-      let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        const transcript = result[0]?.transcript || '';
-        if (result.isFinal) finalText += transcript;
-        else interim += transcript;
+        const transcript = event.results[i][0]?.transcript || '';
+        if (echoPossible() && !isUserVoice(transcript)) echoes.add(i);
+        else echoes.delete(i);
       }
-      showInterim((finalText + ' ' + interim).trim());
+      let text = '';
+      for (let i = 0; i < event.results.length; i++) {
+        if (!echoes.has(i)) text += event.results[i][0]?.transcript || '';
+      }
+      text = text.trim();
+      if (!text) return;
+
+      if (speechActive) {
+        // L'utilisateur prend la parole : la voix se tait immédiatement.
+        if (state.awaiting) state.muted = true;
+        stopSpeaking();
+        setVoiceState('listening');
+      }
+      heard = text;
+      showInterim(text);
+      clearTimeout(silenceTimer);
+      silenceTimer = setTimeout(flushHeard, SILENCE_MS);
     };
 
     rec.onerror = (event) => {
@@ -1416,7 +1461,7 @@
         'service-not-allowed': 'Service de reconnaissance vocale indisponible dans ce navigateur.',
         'audio-capture': 'Aucun microphone détecté.',
         network: 'Reconnaissance vocale : problème réseau.',
-        'language-not-supported': "Langue non prise en charge par la reconnaissance vocale.",
+        'language-not-supported': 'Langue non prise en charge par la reconnaissance vocale.',
       };
       toast(messages[gotError] || `Erreur micro : ${gotError}`, 'error');
     };
@@ -1424,25 +1469,17 @@
     rec.onend = () => {
       if (recognition !== rec) return;
       recognition = null;
-      hideInterim();
-
-      const text = finalText.trim();
-      if (text) {
-        handleUtterance(text);
+      if (heard) {
+        flushHeard();
         return;
       }
-
       const recoverable = !gotError || gotError === 'no-speech' || gotError === 'aborted';
       if (state.callMode && recoverable) {
-        // En mode appel, on réécoute silencieusement.
-        setVoiceState('listening');
-        setTimeout(() => {
-          if (state.callMode && state.voiceState === 'listening' && !recognition) startListening();
-        }, 380);
+        // Le navigateur ferme le micro après un silence : on le rouvre.
+        setTimeout(keepMic, 300);
         return;
       }
-
-      if (gotError && !recoverable) {
+      if (!recoverable) {
         state.callMode = false;
         updateCallUI();
       }
@@ -1451,12 +1488,30 @@
 
     try {
       rec.start();
-      setVoiceState('listening');
     } catch (err) {
       recognition = null;
       toast('Micro indisponible : ' + err.message, 'error');
       setVoiceState('idle');
     }
+  }
+
+  async function flushHeard() {
+    let text = heard;
+    releaseRecognition();
+    if (!text) return;
+    const fresh = novelWords(text);
+    // Un « stop » entouré d'un reste d'écho doit rester une commande.
+    if (fresh.length <= 2 && fresh.some((w) => w === 'stop' || w === 'arrete')) text = 'stop';
+    // Pendant que l'agent travaille, un mot isolé est le plus souvent un bruit.
+    const noise =
+      state.callMode &&
+      (state.busy || state.awaiting) &&
+      !state.permissions.length &&
+      !state.forms.length &&
+      !normalize(text).includes(' ') &&
+      !['stop', 'arrete', 'annule', 'raccroche'].includes(normalize(text));
+    if (!noise) await handleUtterance(text);
+    keepMic();
   }
 
   function onMicClick() {
@@ -1565,6 +1620,7 @@
     el.rateValue.textContent = `${Number(state.rate).toFixed(2)}×`;
     el.autoSpeakToggle.checked = Boolean(state.autoSpeak);
     el.announceToggle.checked = Boolean(state.announce);
+    el.bargeToggle.checked = Boolean(state.bargeIn);
     renderVoiceSelect();
   }
 
@@ -1584,6 +1640,12 @@
       state.rate = Number(el.rateRange.value);
       LS.set('rate', state.rate);
       el.rateValue.textContent = `${state.rate.toFixed(2)}×`;
+    });
+
+    el.bargeToggle.addEventListener('change', () => {
+      state.bargeIn = el.bargeToggle.checked;
+      LS.set('bargeIn', state.bargeIn);
+      if (!state.bargeIn && state.voiceState === 'speaking') releaseRecognition();
     });
 
     el.announceToggle.addEventListener('change', () => {
