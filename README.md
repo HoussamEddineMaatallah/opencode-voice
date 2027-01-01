@@ -13,6 +13,10 @@ OpenCode Voice est une interface web d'appels vocaux pour [OpenCode](https://ope
 ## ✨ Fonctionnalités
 
 - 📞 **Mode appel** mains libres : tu parles, l'agent répond, le micro se rouvre
+- ⚡ La réponse est lue phrase par phrase, pendant que l'agent écrit
+- 💬 Commandes vocales : « stop », « répète », « nouvelle session », « raccroche »
+- ✋ Autorisations (« autorise » / « refuse ») et réponses aux questions à la voix
+- 🔊 Annonce des actions, signal sonore et micro animé selon ton volume
 - 🗣️ Reconnaissance et synthèse vocales (français, anglais, espagnol, arabe, allemand)
 - 🛠️ Suivi en direct des actions de l'agent (terminal, fichiers, recherche)
 - 🔐 Demandes d'autorisation et questions de l'agent affichées dans l'interface

@@ -161,12 +161,21 @@
     voiceURI: LS.get('voiceURI', ''),
     rate: LS.get('rate', 1.05),
     autoSpeak: LS.get('autoSpeak', true),
+    announce: LS.get('announce', true),
+    muted: false, // voix coupée pour le tour en cours
   };
 
   let recognition = null;
   let pollTimer = null;
   let speakRun = 0;
   let currentUtterance = null;
+  let speechQueue = [];
+  let speechActive = false;
+  let speechDone = null;
+  const spokenChars = new Map(); // id du message → caractères déjà lus
+  const announcedTools = new Set();
+  let audioCtx = null;
+  let meter = null;
   let voices = [];
   let lastTranscriptSig = '';
   let lastPendingSig = '';
@@ -182,7 +191,7 @@
     const ids = [
       'connCard', 'connDot', 'connTitle', 'connUrl', 'connDir',
       'sessionSelect', 'newSessionBtn', 'modelSelect', 'variantField', 'variantSelect',
-      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle',
+      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle', 'announceToggle',
       'sessionTitle', 'statusPill', 'statusText', 'callBtn', 'callBtnText',
       'banner', 'bannerText', 'bannerClose', 'transcript', 'emptyState', 'messages',
       'pendingZone', 'interim', 'interimText', 'textForm', 'textInput',
@@ -810,11 +819,18 @@
     state.forms = live.forms || [];
     renderPending();
 
+    if (state.awaiting) {
+      announceTools();
+      speakProgress();
+    }
+
     // Annonce vocale/visuelle des nouvelles demandes
+    let ask = false;
     for (const p of state.permissions) {
       const key = 'perm:' + p.id;
       if (!announcedRequests.has(key)) {
         announcedRequests.add(key);
+        ask = true;
         toast(`L'agent demande une autorisation : ${ACTION_LABELS[p.action] || p.action}`);
       }
     }
@@ -822,9 +838,12 @@
       const key = 'form:' + f.id;
       if (!announcedRequests.has(key)) {
         announcedRequests.add(key);
+        ask = true;
         toast("L'agent attend une réponse à sa question.");
       }
     }
+
+    if (ask) askAloud();
 
     if (state.awaiting) {
       if (!state.busy && hasFreshReply()) {
@@ -878,24 +897,16 @@
     state.busy = false;
     const reply = findReply();
 
-    let textToSpeak = '';
-    if (!reply) {
-      textToSpeak = "Je n'ai pas reçu de réponse.";
-    } else if (reply.error) {
-      textToSpeak = `L'agent a rencontré une erreur : ${reply.error}`;
-    } else if (reply.text && reply.text.trim()) {
-      textToSpeak = reply.text;
-    } else if (reply.tools?.length) {
-      textToSpeak = "C'est fait.";
-    } else {
-      textToSpeak = "L'agent a terminé.";
-    }
-
-    if (state.autoSpeak && HAS_TTS) {
-      speak(textToSpeak, { onDone: () => onReplySpoken() });
-    } else {
+    if (!state.autoSpeak || !HAS_TTS || state.muted) {
       onReplySpoken();
+      return;
     }
+    if (state.voiceState === 'listening') releaseRecognition();
+    speakProgress(true);
+    if (reply?.error) enqueueSpeech(`L'agent a rencontré une erreur : ${reply.error}`);
+    else if (!reply) enqueueSpeech("Je n'ai pas reçu de réponse.");
+    else if (!reply.text?.trim()) enqueueSpeech("C'est fait.");
+    whenSpeechDone(onReplySpoken);
   }
 
   function onReplySpoken() {
@@ -925,6 +936,9 @@
     releaseRecognition();
     if (state.voiceState === 'speaking') stopSpeaking();
 
+    state.muted = false;
+    spokenChars.clear();
+    announcedTools.clear();
     state.awaiting = true;
     state.awaitingSince = Date.now();
     state.tempUser = text;
@@ -1014,6 +1028,7 @@
       .replace(/^\s*\d+\.\s+/gm, '')
       .replace(/https?:\/\/\S+/g, 'lien')
       .replace(/[|_~>#]/g, ' ')
+      .replace(/([.!?…:;,])\n+/g, '$1 ')
       .replace(/\n{2,}/g, '. ')
       .replace(/\n/g, ', ')
       .replace(/\s{2,}/g, ' ')
@@ -1042,60 +1057,284 @@
     return chunks.filter(Boolean);
   }
 
-  function speak(text, { onDone } = {}) {
-    if (!HAS_TTS) {
-      onDone?.();
+  function pumpSpeech() {
+    if (speechActive) return;
+    const chunk = speechQueue.shift();
+    if (chunk === undefined) {
+      currentUtterance = null;
+      const done = speechDone;
+      speechDone = null;
+      if (done) done();
+      else if (state.awaiting && state.voiceState === 'speaking') setVoiceState('thinking');
       return;
     }
-    stopSpeaking();
-    const run = ++speakRun;
-    const clean = speechify(text);
-    if (!clean) {
-      onDone?.();
-      return;
-    }
-    const chunks = splitForSpeech(clean);
-    const voice = pickVoice();
+    const run = speakRun;
+    speechActive = true;
     setVoiceState('speaking');
-    let i = 0;
-
+    const u = new SpeechSynthesisUtterance(chunk);
+    u.lang = state.lang;
+    u.rate = state.rate;
+    const voice = pickVoice();
+    if (voice) u.voice = voice;
     const next = () => {
       if (run !== speakRun) return;
-      if (i >= chunks.length) {
-        currentUtterance = null;
-        onDone?.();
-        return;
-      }
-      const u = new SpeechSynthesisUtterance(chunks[i++]);
-      u.lang = state.lang;
-      u.rate = state.rate;
-      u.pitch = 1;
-      if (voice) u.voice = voice;
-      u.onend = () => next();
-      u.onerror = (e) => {
-        if (e.error === 'interrupted' || e.error === 'canceled') return;
-        next();
-      };
-      currentUtterance = u;
-      try {
-        window.speechSynthesis.resume();
-      } catch {
-        /* ignore */
-      }
-      window.speechSynthesis.speak(u);
+      speechActive = false;
+      pumpSpeech();
     };
-    next();
+    u.onend = next;
+    u.onerror = (e) => {
+      if (e.error !== 'interrupted' && e.error !== 'canceled') next();
+    };
+    currentUtterance = u;
+    window.speechSynthesis.resume();
+    window.speechSynthesis.speak(u);
+  }
+
+  function enqueueSpeech(text) {
+    if (!HAS_TTS) return;
+    const clean = speechify(text);
+    if (!clean) return;
+    if (state.voiceState === 'listening') releaseRecognition();
+    speechQueue.push(...splitForSpeech(clean));
+    pumpSpeech();
+  }
+
+  function whenSpeechDone(callback) {
+    speechDone = callback;
+    pumpSpeech();
+  }
+
+  function speak(text, { onDone } = {}) {
+    stopSpeaking();
+    enqueueSpeech(text);
+    whenSpeechDone(onDone);
   }
 
   function stopSpeaking() {
     speakRun++;
     currentUtterance = null;
-    if (HAS_TTS) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        /* ignore */
+    speechQueue = [];
+    speechActive = false;
+    speechDone = null;
+    if (HAS_TTS) window.speechSynthesis.cancel();
+  }
+
+  /** Lit les phrases terminées du tour en cours, sans attendre la fin de la réponse. */
+  function speakProgress(final = false) {
+    if (!state.autoSpeak || state.muted || !HAS_TTS) return;
+    for (const m of state.messages) {
+      if (m.role !== 'assistant' || (m.time || 0) < state.awaitingSince - 3000) continue;
+      const text = m.text || '';
+      const from = spokenChars.get(m.id) || 0;
+      let cut = text.length;
+      if (!final && !m.completedAt) {
+        cut = 0;
+        // Le point d'une puce numérotée (« 2. ») ne termine pas une phrase.
+        for (const match of text.matchAll(/(?<!(?:^|\n)\s*\d+)[.!?…](?=\s)|\n/g)) cut = match.index + 1;
+        // Ne jamais couper à l'intérieur d'un bloc de code.
+        if ((text.slice(0, cut).split('```').length - 1) % 2) continue;
       }
+      if (cut <= from) continue;
+      spokenChars.set(m.id, cut);
+      enqueueSpeech(text.slice(from, cut).trim());
+    }
+  }
+
+  const TOOL_PHRASES = {
+    shell: 'Je lance une commande.',
+    bash: 'Je lance une commande.',
+    read: 'Je lis tes fichiers.',
+    glob: 'Je cherche dans le projet.',
+    grep: 'Je cherche dans le projet.',
+    write: "J'écris un fichier.",
+    edit: 'Je modifie le code.',
+    patch: 'Je modifie le code.',
+    websearch: 'Je cherche sur le web.',
+    webfetch: 'Je consulte une page web.',
+  };
+
+  function announceTools() {
+    if (!state.autoSpeak || !state.announce || state.muted || !state.lang.startsWith('fr')) return;
+    for (const m of state.messages) {
+      if (m.role !== 'assistant' || (m.time || 0) < state.awaitingSince - 3000) continue;
+      for (const t of m.tools || []) {
+        const phrase = TOOL_PHRASES[t.name];
+        if (!phrase || t.status !== 'running' || announcedTools.has(phrase)) continue;
+        announcedTools.add(phrase);
+        enqueueSpeech(phrase);
+      }
+    }
+  }
+
+  // ─────────────────────────── Sons et niveau du micro ───────────────────────────
+
+  function beep(frequency) {
+    try {
+      audioCtx = audioCtx || new AudioContext();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.15);
+      osc.connect(gain).connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.16);
+    } catch {
+      /* audio indisponible */
+    }
+  }
+
+  async function startMeter() {
+    if (meter || !navigator.mediaDevices?.getUserMedia) return;
+    const current = (meter = {});
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (meter !== current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      current.stream = stream;
+      audioCtx = audioCtx || new AudioContext();
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      current.source = audioCtx.createMediaStreamSource(stream);
+      current.source.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+      const draw = () => {
+        if (meter !== current) return;
+        analyser.getByteTimeDomainData(data);
+        const rms = Math.sqrt(data.reduce((sum, v) => sum + (v - 128) ** 2, 0) / data.length) / 128;
+        el.micBtn.style.setProperty('--level', Math.min(1, rms * 6).toFixed(2));
+        requestAnimationFrame(draw);
+      };
+      draw();
+    } catch {
+      /* pas d'accès au micro : l'animation reste fixe */
+    }
+  }
+
+  function stopMeter() {
+    if (!meter) return;
+    meter.source?.disconnect();
+    meter.stream?.getTracks().forEach((t) => t.stop());
+    meter = null;
+    el.micBtn.style.setProperty('--level', 0);
+  }
+
+  // ─────────────────────────── Commandes et réponses vocales ───────────────────────────
+
+  const normalize = (text) =>
+    String(text)
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+
+  function backToWork() {
+    releaseRecognition();
+    afterCommand();
+    pollSoon(150);
+  }
+
+  async function replyPermission(permission, decision) {
+    await api(`/api/sessions/${encodeURIComponent(state.sessionID)}/permission/${encodeURIComponent(permission.id)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    });
+    state.permissions = state.permissions.filter((x) => x.id !== permission.id);
+    renderPending();
+  }
+
+  /** Répond à voix haute à une question à un seul champ. Renvoie false si l'écran est nécessaire. */
+  async function replyForm(form, spoken) {
+    const fields = (form.fields || []).filter((f) => !f.hidden);
+    if (fields.length !== 1) return false;
+    const field = fields[0];
+    const said = normalize(spoken);
+    let value = null;
+    if (field.options?.length) {
+      const index = ['un', 'deux', 'trois', 'quatre', 'cinq'].findIndex((n) => said === n || said === `option ${n}`);
+      const option =
+        field.options.find((o) => normalize(o.label || o.value) === said) ||
+        field.options[index] ||
+        field.options[Number(said.replace('option ', '')) - 1];
+      if (option) value = field.type === 'multiselect' ? [option.value] : option.value;
+    } else if (field.type === 'string') value = spoken;
+    else if (field.type === 'boolean' && (said === 'oui' || said === 'non')) value = said === 'oui';
+    if (value === null) return false;
+    await api(`/api/sessions/${encodeURIComponent(state.sessionID)}/form/${encodeURIComponent(form.id)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answer: { [field.key]: value } }),
+    });
+    state.forms = state.forms.filter((f) => f.id !== form.id);
+    renderPending();
+    return true;
+  }
+
+  async function handleUtterance(text) {
+    const said = normalize(text);
+
+    if (['raccroche', 'raccrocher', 'fin de l appel'].includes(said)) return hangUp();
+    if (['stop', 'arrete', 'arrete toi', 'annule'].includes(said)) {
+      state.muted = true;
+      stopSpeaking();
+      if (state.busy) await interruptAgent();
+      return afterCommand();
+    }
+
+    try {
+      const permission = state.permissions[0];
+      if (permission) {
+        // Phrases exactes uniquement, et jamais « toujours » à la voix.
+        if (said === 'autorise' || said === 'j autorise') await replyPermission(permission, 'once');
+        else if (said === 'refuse' || said === 'je refuse') await replyPermission(permission, 'reject');
+        else return say('Dis « autorise » ou « refuse ».');
+        return backToWork();
+      }
+      if (state.forms[0]) {
+        if (await replyForm(state.forms[0], text)) return backToWork();
+        return say("Je n'ai pas compris. Répète, ou réponds à l'écran.");
+      }
+    } catch (err) {
+      toast('Réponse impossible : ' + err.message, 'error');
+      return afterCommand();
+    }
+
+    if (said === 'nouvelle session') {
+      await createSession();
+      return say('Nouvelle session.');
+    }
+    if (said === 'repete') return say(findReply()?.text || "Je n'ai encore rien à répéter.");
+
+    sendMessage(text);
+  }
+
+  function afterCommand() {
+    if (state.busy || state.awaiting) setVoiceState('thinking');
+    else onReplySpoken();
+  }
+
+  function say(text) {
+    if (!HAS_TTS || !state.autoSpeak) toast(text);
+    else enqueueSpeech(text);
+    whenSpeechDone(() => {
+      if (state.callMode) startListening();
+      else setVoiceState(state.awaiting ? 'thinking' : 'idle');
+    });
+  }
+
+  /** Lit à voix haute une demande de l'agent, puis écoute la réponse. */
+  function askAloud() {
+    if (!state.callMode) return;
+    const permission = state.permissions[0];
+    const form = state.forms[0];
+    if (permission) {
+      say(`J'ai besoin d'une autorisation : ${ACTION_LABELS[permission.action] || permission.action}. Dis « autorise » ou « refuse ».`);
+    } else if (form) {
+      const field = (form.fields || []).find((f) => !f.hidden);
+      const options = (field?.options || []).map((o, i) => `${i + 1} : ${o.label || o.value}`).join('. ');
+      say(`J'ai une question. ${field?.title || form.title || ''}. ${options}`);
     }
   }
 
@@ -1189,7 +1428,7 @@
 
       const text = finalText.trim();
       if (text) {
-        sendMessage(text);
+        handleUtterance(text);
         return;
       }
 
@@ -1235,7 +1474,7 @@
       }
       return;
     }
-    if (state.voiceState === 'thinking') {
+    if (state.voiceState === 'thinking' && !state.permissions.length && !state.forms.length) {
       toast("L'agent réfléchit encore… appuie à nouveau pour interrompre.");
       // Deuxième appui pendant la réflexion = interrompre
       if (state.busy) interruptAgent();
@@ -1243,6 +1482,12 @@
     }
     if (state.voiceState === 'speaking') {
       stopSpeaking();
+      // Pendant que l'agent travaille, le micro coupe seulement la voix.
+      if (state.awaiting && !state.permissions.length && !state.forms.length) {
+        state.muted = true;
+        setVoiceState('thinking');
+        return;
+      }
     }
     startListening();
   }
@@ -1271,6 +1516,7 @@
 
   function hangUp() {
     state.callMode = false;
+    if (state.awaiting) state.muted = true;
     updateCallUI();
     stopSpeaking();
     releaseRecognition();
@@ -1289,6 +1535,10 @@
   };
 
   function setVoiceState(next) {
+    if (next === 'listening') {
+      if (state.voiceState !== 'listening') beep(660);
+      startMeter();
+    } else stopMeter();
     state.voiceState = next;
     el.micBtn.dataset.state = next;
     el.statusPill.dataset.state = next;
@@ -1314,6 +1564,7 @@
     el.rateRange.value = String(state.rate);
     el.rateValue.textContent = `${Number(state.rate).toFixed(2)}×`;
     el.autoSpeakToggle.checked = Boolean(state.autoSpeak);
+    el.announceToggle.checked = Boolean(state.announce);
     renderVoiceSelect();
   }
 
@@ -1333,6 +1584,11 @@
       state.rate = Number(el.rateRange.value);
       LS.set('rate', state.rate);
       el.rateValue.textContent = `${state.rate.toFixed(2)}×`;
+    });
+
+    el.announceToggle.addEventListener('change', () => {
+      state.announce = el.announceToggle.checked;
+      LS.set('announce', state.announce);
     });
 
     el.autoSpeakToggle.addEventListener('change', () => {

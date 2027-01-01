@@ -744,6 +744,10 @@ kbd {
   background: radial-gradient(circle at 32% 26%, #a5f3fc 0%, #22d3ee 42%, #0e7490 100%);
   box-shadow: 0 12px 40px rgba(34, 211, 238, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.45);
 }
+.orb[data-state="listening"] {
+  transform: scale(calc(1 + var(--level, 0) * 0.25));
+  transition: transform 0.08s linear;
+}
 .orb[data-state="listening"] .orb-icon { display: none; }
 .orb[data-state="listening"] .orb-bars { display: flex; }
 .orb[data-state="listening"]::before,
