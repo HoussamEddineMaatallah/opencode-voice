@@ -131,7 +131,7 @@ button { cursor: pointer; }
   text-overflow: ellipsis;
 }
 
-.side-section { display: flex; flex-direction: column; gap: 9px; }
+.side-section { display: flex; flex-direction: column; gap: 9px; flex: none; }
 
 .side-section h2 {
   margin: 0 0 0 2px;
@@ -155,7 +155,7 @@ button { cursor: pointer; }
 .field > span { display: flex; justify-content: space-between; align-items: baseline; }
 .field b { color: var(--text); font-weight: 600; }
 
-select, input[type="text"], input[type="number"] {
+select, input[type="text"], input[type="number"], input[type="password"] {
   width: 100%;
   padding: 9px 10px;
   font-size: 12.5px;
@@ -177,7 +177,7 @@ select {
 }
 select option, select optgroup { background: #11162a; color: var(--text); }
 select:hover, input[type="text"]:hover { border-color: var(--border-strong); }
-select:focus, input[type="text"]:focus, input[type="number"]:focus {
+select:focus, input[type="password"]:focus, input[type="text"]:focus, input[type="number"]:focus {
   border-color: rgba(124, 92, 255, 0.75);
   box-shadow: 0 0 0 3px rgba(124, 92, 255, 0.18);
 }

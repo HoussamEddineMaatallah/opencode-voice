@@ -344,6 +344,33 @@ const routes = [
     },
   },
 
+  // --- Clés API ------------------------------------------------------------
+  {
+    method: 'GET',
+    pattern: /^\/api\/integrations$/,
+    handler: async () => {
+      const data = await oc('/api/integration');
+      const integrations = (data?.data || [])
+        // Seuls les fournisseurs qui ne demandent rien d'autre que la clé.
+        .filter((i) => i.methods.some((m) => m.type === 'key' && !m.form))
+        .map((i) => ({ id: i.id, name: i.name, connected: i.connections.length > 0 }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      return { integrations };
+    },
+  },
+  {
+    // La clé est transmise à OpenCode, qui l'enregistre ; elle n'est ni conservée ni journalisée ici.
+    method: 'POST',
+    pattern: /^\/api\/integrations\/([^/]+)\/key$/,
+    handler: async (req, url, [id]) => {
+      const body = await readJsonBody(req);
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      if (!key) throw Object.assign(new Error('Clé vide'), { status: 400 });
+      await oc(`/api/integration/${encodeURIComponent(id)}/connect/key`, { method: 'POST', body: { key } });
+      return { ok: true };
+    },
+  },
+
   // --- Sessions ------------------------------------------------------------
   {
     method: 'GET',
@@ -366,6 +393,7 @@ const routes = [
       };
       if (body.model?.providerID && body.model?.id) {
         payload.model = { providerID: body.model.providerID, id: body.model.id };
+        if (body.model.variant) payload.model.variant = body.model.variant;
       }
       const data = await oc('/api/session', { method: 'POST', body: payload });
       return { session: normalizeSession(data.data) };
@@ -486,7 +514,7 @@ async function handleApi(req, res, url) {
     try {
       const params = match.slice(1).map(decodeURIComponent);
       // « .. » encodé resterait un segment de chemin une fois transmis à OpenCode.
-      if (params.some((p) => !/^[\w-]+$/.test(p))) {
+      if (params.some((p) => !/^(?!\.+$)[\w.-]+$/.test(p))) {
         throw Object.assign(new Error('Identifiant invalide'), { status: 400 });
       }
       const result = await route.handler(req, url, params);

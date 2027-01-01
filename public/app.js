@@ -196,7 +196,7 @@
     const ids = [
       'connCard', 'connDot', 'connTitle', 'connUrl', 'connDir',
       'sessionSelect', 'newSessionBtn', 'modelSelect', 'variantField', 'variantSelect',
-      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle', 'announceToggle', 'bargeToggle',
+      'langSelect', 'voiceSelect', 'rateRange', 'rateValue', 'autoSpeakToggle', 'announceToggle', 'bargeToggle', 'keyForm', 'providerSelect', 'keyInput',
       'sessionTitle', 'statusPill', 'statusText', 'callBtn', 'callBtnText',
       'banner', 'bannerText', 'bannerClose', 'transcript', 'emptyState', 'messages',
       'pendingZone', 'interim', 'interimText', 'textForm', 'textInput',
@@ -320,6 +320,9 @@
     }
   }
 
+  /** Variante la plus rapide proposée par le modèle. */
+  const fastVariant = (m) => ['none', 'minimal', 'low'].find((v) => m?.variants?.includes(v));
+
   function onModelChange() {
     const key = el.modelSelect.value;
     const m = state.models.find((x) => modelKey(x) === key);
@@ -327,7 +330,8 @@
     state.model = { providerID: m.providerID, id: m.id };
     LS.set('model', key);
     const savedVariant = LS.get('variant:' + key, '');
-    if (savedVariant && m.variants.includes(savedVariant)) state.model.variant = savedVariant;
+    const variant = savedVariant && m.variants.includes(savedVariant) ? savedVariant : fastVariant(m);
+    if (variant) state.model.variant = variant;
     populateVariants();
     applyModelToSession();
   }
@@ -339,6 +343,41 @@
     else delete state.model.variant;
     LS.set('variant:' + modelKey(state.model), v);
     applyModelToSession();
+  }
+
+  // ─────────────────────────── Clés API ───────────────────────────
+
+  async function loadIntegrations() {
+    try {
+      const { integrations } = await api('/api/integrations');
+      const selected = el.providerSelect.value;
+      el.providerSelect.innerHTML = '';
+      for (const i of integrations) {
+        el.providerSelect.appendChild(new Option(i.connected ? `✓ ${i.name}` : i.name, i.id));
+      }
+      el.providerSelect.value = selected || 'openai';
+    } catch (err) {
+      toast('Liste des fournisseurs indisponible : ' + err.message, 'error');
+    }
+  }
+
+  async function onKeySubmit(e) {
+    e.preventDefault();
+    const id = el.providerSelect.value;
+    const key = el.keyInput.value.trim();
+    if (!id || !key) return;
+    el.keyInput.value = '';
+    try {
+      await api(`/api/integrations/${encodeURIComponent(id)}/key`, { method: 'POST', body: JSON.stringify({ key }) });
+      toast('Clé enregistrée dans OpenCode. Choisis un modèle dans la liste.');
+      // OpenCode met un instant à publier les modèles du nouveau fournisseur.
+      setTimeout(() => {
+        loadModels();
+        loadIntegrations();
+      }, 1200);
+    } catch (err) {
+      toast('Clé refusée : ' + err.message, 'error');
+    }
   }
 
   // ─────────────────────────── Sessions ───────────────────────────
@@ -377,7 +416,10 @@
     const fallback = state.health?.defaultModel || state.models[0];
     const chosen = preferred || (fallback ? state.models.find((m) => modelKey(m) === modelKey(fallback)) || fallback : null);
     const body = { title: 'Appel vocal' };
-    if (chosen) body.model = { providerID: chosen.providerID, id: chosen.id };
+    if (chosen) {
+      const variant = LS.get('variant:' + modelKey(chosen), '') || fastVariant(chosen);
+      body.model = { providerID: chosen.providerID, id: chosen.id, ...(variant ? { variant } : {}) };
+    }
     try {
       const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify(body) });
       const session = res.session;
@@ -802,7 +844,7 @@
           handleLive(live);
           const active =
             state.busy || state.voiceState === 'thinking' || state.permissions.length > 0 || state.forms.length > 0;
-          delay = active ? 600 : 2400;
+          delay = active ? 250 : 2400;
         }
       } catch {
         delay = 3000;
@@ -1135,6 +1177,11 @@
         cut = 0;
         // Le point d'une puce numérotée (« 2. ») ne termine pas une phrase.
         for (const match of text.matchAll(/(?<!(?:^|\n)\s*\d+)[.!?…](?=\s)|\n/g)) cut = match.index + 1;
+        // Pour commencer à parler plus tôt, la toute première lecture s'arrête aussi à une virgule.
+        if (!cut && !from) {
+          const comma = /^[\s\S]{30,}?[,;:](?=\s)/.exec(text);
+          if (comma) cut = comma[0].length;
+        }
         // Ne jamais couper à l'intérieur d'un bloc de code.
         if ((text.slice(0, cut).split('```').length - 1) % 2) continue;
       }
@@ -1359,7 +1406,7 @@
   }
 
   // Le micro reste ouvert pendant l'appel, y compris quand l'agent parle (coupure de parole).
-  const SILENCE_MS = 1100; // silence qui marque la fin d'une phrase
+  const SILENCE_MS = 700; // silence qui marque la fin d'une phrase
   const ECHO_MS = 1500; // la reconnaissance peut restituer la voix de synthèse avec retard
   const INTERRUPT_WORDS = ['stop', 'arrete', 'attends', 'attend', 'wait'];
 
@@ -1664,6 +1711,7 @@
 
   function bindEvents() {
     bindSettings();
+    el.keyForm.addEventListener('submit', onKeySubmit);
 
     el.micBtn.addEventListener('click', onMicClick);
     el.callBtn.addEventListener('click', toggleCall);
@@ -1744,6 +1792,7 @@
       showBanner(`Serveur OpenCode injoignable : ${state.health?.error || 'inconnu'}. Démarre OpenCode puis recharge la page.`, 'error');
     }
 
+    loadIntegrations();
     await Promise.all([loadModels(), loadSessions()]);
 
     if (state.connected) {

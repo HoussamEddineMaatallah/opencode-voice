@@ -16,6 +16,7 @@ OpenCode Voice est une interface web d'appels vocaux pour [OpenCode](https://ope
 - ⚡ La réponse est lue phrase par phrase, pendant que l'agent écrit
 - ✂️ Coupure de parole : commence à parler et la voix se tait (un casque évite les échos)
 - 🤏 Réponses courtes, adaptées à la conversation
+- 🔑 Ajout de clés API (OpenAI, Google, Groq, OpenRouter…) depuis l'interface ; OpenCode les enregistre
 - 💬 Commandes vocales : « stop », « répète », « nouvelle session », « raccroche »
 - ✋ Autorisations (« autorise » / « refuse ») et réponses aux questions à la voix
 - 🔊 Annonce des actions, signal sonore et micro animé selon ton volume
