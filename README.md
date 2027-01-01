@@ -31,7 +31,7 @@ OpenCode Voice est une interface web d'appels vocaux pour [OpenCode](https://ope
 **Prérequis :** Node.js 20+, OpenCode V2 installé et lancé au moins une fois, Chrome ou Edge.
 
 ```bash
-git clone https://github.com/<ton-compte>/opencode-voice.git
+git clone https://github.com/HoussamEddineMaatallah/opencode-voice.git
 cd opencode-voice
 npm start
 ```
