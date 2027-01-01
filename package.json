@@ -1,0 +1,17 @@
+{
+  "name": "opencode-voice",
+  "version": "1.0.0",
+  "description": "Interface vocale interactive (appels mains libres) pour OpenCode — parle, l'agent agit, il te répond à voix haute.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "opencode-voice": "./server.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
